@@ -5,6 +5,7 @@ mutable struct MMAWorkspace
     asyinit::Float64
     asyincr::Float64
     asydecr::Float64
+    asymove::Float64
     move::Float64
 
     a0::Float64
@@ -41,15 +42,15 @@ mutable struct MMAWorkspace
 end
 
 """
-    MMAWorkspace(m::Int, n::Int, a0, a, c, d; asyinit=0.5, asyincr=1.2, asydecr=0.7, move=0.5)
+    MMAWorkspace(m::Int, n::Int, a0, a, c, d; asyinit=0.5, asyincr=1.2, asydecr=0.7, asymove=0.5, move=0.5)
 
 Prepares an optimization with `m` constraints and `n` design variables.
 
 `a0`, `a`, `c` and `d` are MMA parameters
 """
-function MMAWorkspace(m::Int, n::Int, xmin, xmax, a0, a, c, d; asyinit=0.5, asyincr=1.2, asydecr=0.7, move=0.5)
+function MMAWorkspace(m::Int, n::Int, xmin, xmax, a0, a, c, d; asyinit=0.5, asyincr=1.2, asydecr=0.7, asymove=0.5, move=0.5)
     MMAWorkspace(
-        asyinit, asyincr, asydecr, move, a0, a, c, d, m, n,
+        asyinit, asyincr, asydecr, asymove, move, a0, a, c, d, m, n,
         Vector{Float64}(undef, n), Vector{Float64}(undef, n), Vector{Float64}(undef, n), Vector{Float64}(undef, n), # low upp alfa beta
         Vector{Float64}(undef, n), Vector{Float64}(undef, n), # p0 q0
         Matrix{Float64}(undef, m, n), Matrix{Float64}(undef, m, n), Vector{Float64}(undef, m), # p q r
@@ -68,7 +69,7 @@ Returns the updated value of the design variables, solving the MMA subproblem wi
 `x` must have size `(n,)`, `dobjdx` must have size `(n,)`, `cons` must have size `(m,)`, and `dconsdx` must have size `(m, n)`
 """
 function mma_update!(workspace, x, dobjdx, cons, dconsdx)
-    @unpack a0, a, c, d, asyinit, asyincr, asydecr, move, m, n, iter = workspace
+    @unpack a0, a, c, d, asyinit, asyincr, asydecr, asymove, move, m, n, iter = workspace
     @unpack low, upp, alfa, beta = workspace
     @unpack p0, q0, p, q, r = workspace
     @unpack xmin, xmax, xold1, xold2 = workspace
@@ -105,8 +106,8 @@ function mma_update!(workspace, x, dobjdx, cons, dconsdx)
         ux = upp[j] - x[j]
         xl = x[j] - low[j]
 
-        alfa[j] = max(xmin[j], low[j] + albefa * xl, x[j] - move * xmaxmin)
-        beta[j] = min(xmax[j], upp[j] - albefa * ux, x[j] + move * xmaxmin)
+        alfa[j] = max(xmin[j], low[j] + albefa * xl, x[j] - asymove * xmaxmin)
+        beta[j] = min(xmax[j], upp[j] - albefa * ux, x[j] + asymove * xmaxmin)
 
         df_plus = max(dobjdx[j], 0)
         df_minus = max(-dobjdx[j], 0)
@@ -164,6 +165,9 @@ function mma_update!(workspace, x, dobjdx, cons, dconsdx)
 
     # solve the subproblem
     optimize(dual_obj, dual_jac!, zeros(m), fill(Inf, m), ones(m))
+
+    # aplly external move limits to primal_x
+    @. primal_x = clamp(primal_x, x .- move, x .+ move)
 
     # update state
     workspace.iter += 1
