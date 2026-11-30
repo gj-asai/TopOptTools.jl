@@ -1,7 +1,7 @@
 name = "TopOptTools"
 uuid = "d486209d-77d0-459c-90e8-0e65762702e0"
 authors = ["Gustavo Asai"]
-version = "0.10.2"
+version = "0.10.3"
 
 [deps]
 Ferrite = "c061ca5d-56c9-439f-9c0e-210fe06d3992"
@@ -9,7 +9,6 @@ ForwardDiff = "f6369f11-7733-5829-9624-2563aa707210"
 LinearAlgebra = "37e2e46d-f89d-539d-b4ee-838fcccc9c8e"
 MKL = "33e6dc65-8f57-5167-99aa-e5a354878fb2"
 NearestNeighbors = "b8a86587-4115-5ab1-83bc-aa920d37bbce"
-Optim = "429524aa-4258-5aef-a3af-852621145aeb"
 Pardiso = "46dd5b70-b6fb-5a00-ae2d-e8fea33afaf2"
 SparseArrays = "2f01184e-e22b-5df5-ae63-d93ebab69eaf"
 Tensors = "48a634ad-e948-5137-8d70-aa71f2a747f4"

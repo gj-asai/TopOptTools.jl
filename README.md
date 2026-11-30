@@ -8,7 +8,7 @@ Derivatives of the stiffness matrix with respect to the element variables are co
 Linear systems are solved using MKL Pardiso sparse direct solver via [`Pardiso.jl`](https://github.com/JuliaSparse/Pardiso.jl).
 Parallelization is done via multithreading on the finite element matrix assembly and linear system solve.
 
-MMA subproblems are solved with [`Optim.jl`](https://github.com/JuliaNLSolvers/Optim.jl). The dual problem is solved with the default configuration for box constrained optimizations: Fminbox (a barrier method) with L-BGFS as line search algorithm.
+MMA and GCMMA subproblems are solved with the primal-dual interior point method described in K. Svanberg, *MMA and GCMMA - two methods for nonlinear optimization* (2007).
 
 > [!NOTE]
 > The `TopOptTools` module uses [`MKL.jl`](https://github.com/JuliaLinearAlgebra/MKL.jl) instead of the default BLAS backend. This may affect multithreaded code that interacts with it
@@ -44,6 +44,9 @@ Some reasonable parameters that can be tested in each example:
 ## Structure
 In this repository you can find:
 - `src/`: source code for the module `TopOptTools`
+  - `src/fea/`: finite element model, stiffness assembly and linear solve, materials, material interpolation and loads
+  - `src/mma/`: MMA (`mma.jl`), GCMMA (`gcmma.jl`) and the dual subproblem solver shared by both (`subproblem.jl`)
+  - `src/filtering/`: convolution and PDE filters
 - `examples/`: collection of scripts showing the usage of the package for different optimization formulations. The directory contains its own `Project.toml` and `Manifest.toml` defining an environment to run the scripts
   - `examples/models/`: `.geo` and `.msh` [Gmsh](https://gmsh.info/) files. The meshes are imported to the scripts using [`FerriteGmsh.jl`](https://github.com/Ferrite-FEM/FerriteGmsh.jl)
 

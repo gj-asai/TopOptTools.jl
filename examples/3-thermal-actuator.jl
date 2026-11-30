@@ -127,7 +127,7 @@ function thermal_actuator(volfrac, rρ)
                 adjoint_sensitivities!(dudx, lambda, u, fesolver)
                 for cell in CellIterator(model.dh)
                     e = cellid(cell)
-                    dudx[e] += dot(lambda, ∂f∂x[:, e])
+                    @views dudx[e] += dot(lambda, ∂f∂x[:, e])
                 end
 
                 # Constraint: max volume fraction

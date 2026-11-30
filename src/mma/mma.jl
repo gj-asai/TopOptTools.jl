@@ -34,9 +34,8 @@ mutable struct MMAWorkspace
     primal_x::Vector{Float64}
     primal_y::Vector{Float64}
     primal_z::Float64
-    plam::Vector{Float64}
-    qlam::Vector{Float64}
     cur_lambda::Vector{Float64}
+    sub::SubproblemScratch
 
     iter::Int
 end
@@ -49,6 +48,9 @@ Prepares an optimization with `m` constraints and `n` design variables.
 `a0`, `a`, `c` and `d` are MMA parameters
 """
 function MMAWorkspace(m::Int, n::Int, xmin, xmax, a0, a, c, d; asyinit=0.5, asyincr=1.2, asydecr=0.7, asymove=0.5, move=0.5)
+    a0 > 0 || throw(ArgumentError("a0 must be positive"))
+    all(>=(0), a) && all(>=(0), c) && all(>=(0), d) || throw(ArgumentError("a, c and d must be non negative"))
+    all(i -> c[i] + d[i] > 0, 1:m) || throw(ArgumentError("c[i] + d[i] must be positive for every constraint"))
     MMAWorkspace(
         asyinit, asyincr, asydecr, asymove, move, a0, a, c, d, m, n,
         Vector{Float64}(undef, n), Vector{Float64}(undef, n), Vector{Float64}(undef, n), Vector{Float64}(undef, n), # low upp alfa beta
@@ -56,7 +58,7 @@ function MMAWorkspace(m::Int, n::Int, xmin, xmax, a0, a, c, d; asyinit=0.5, asyi
         Matrix{Float64}(undef, m, n), Matrix{Float64}(undef, m, n), Vector{Float64}(undef, m), # p q r
         xmin, xmax, Vector{Float64}(undef, n), Vector{Float64}(undef, n), # xmin xmax xold1 xold2
         Vector{Float64}(undef, n), Vector{Float64}(undef, m), 0.0, # primal_x primal_y primal_z
-        Vector{Float64}(undef, n), Vector{Float64}(undef, n), Vector{Float64}(undef, m), # plam qlam cur_lambda
+        Vector{Float64}(undef, m), SubproblemScratch(m, n), # cur_lambda sub
         1, # iter
     )
 end
@@ -64,7 +66,7 @@ end
 """
     mma_update!(workspace, x, dobjdx, cons, dconsdx)
 
-Returns the updated value of the design variables, solving the MMA subproblem with a dual method.
+Returns the updated value of the design variables, solving the MMA subproblem with a primal-dual interior point method.
 
 `x` must have size `(n,)`, `dobjdx` must have size `(n,)`, `cons` must have size `(m,)`, and `dconsdx` must have size `(m, n)`
 """
@@ -73,7 +75,7 @@ function mma_update!(workspace, x, dobjdx, cons, dconsdx)
     @unpack low, upp, alfa, beta = workspace
     @unpack p0, q0, p, q, r = workspace
     @unpack xmin, xmax, xold1, xold2 = workspace
-    @unpack primal_x, primal_y, primal_z, plam, qlam, cur_lambda = workspace
+    @unpack primal_x = workspace
 
     raa0 = 1e-5
     albefa = 0.1
@@ -124,47 +126,8 @@ function mma_update!(workspace, x, dobjdx, cons, dconsdx)
         end
     end
 
-    # recover primal variables from the dual variables
-    function update_primal(lambda)
-        cur_lambda == lambda && return
-
-        # plam .= sqrt.(p0 + p' * lambda)
-        mul!(plam, p', lambda)
-        @. plam = sqrt(p0 + plam)
-
-        # qlam .= sqrt.(q0 + q' * lambda)
-        mul!(qlam, q', lambda)
-        @. qlam = sqrt(q0 + qlam)
-
-        @. primal_x = max(alfa, min((plam * low + qlam * upp) / (plam + qlam), beta))
-        @. primal_y = max(0, lambda - c)
-        workspace.primal_z = max(0, lambda ⋅ a - 1.0)
-        cur_lambda .= lambda
-    end
-
-    # subproblem objective from dual variables
-    function dual_obj(lambda)
-        update_primal(lambda)
-        Lx = sum(p0[j] / (upp[j] - primal_x[j]) + q0[j] / (primal_x[j] - low[j]) for j in 1:n) +
-             sum(lambda[i] * (sum((p[i, j] / (upp[j] - primal_x[j]) + q[i, j] / (primal_x[j] - low[j])) for j in 1:n) + r[i]) for i in 1:m)
-        Ly = sum(c[i] * primal_y[i] + primal_y[i]^2 / 2 - lambda[i] * primal_y[i] for i in 1:m)
-        Lz = primal_z[1] + primal_z[1]^2 / 2 - lambda ⋅ a * primal_z[1]
-        return -(Lx + Ly + Lz) # flipping the sign because we want to maximize the objective
-    end
-
-    # subproblem objective derivative from dual variables
-    function dual_jac!(J, lambda)
-        update_primal(lambda)
-        for i in 1:m
-            # TODO: part of this calculations are repeated from dual_obj
-            J[i] = sum((p[i, j] / (upp[j] - primal_x[j]) + q[i, j] / (primal_x[j] - low[j])) for j in 1:n) +
-                   r[i] - a[i] * primal_z[1] - primal_y[i]
-        end
-        J .*= -1.0 # because we flipped the sign of the objective
-    end
-
     # solve the subproblem
-    optimize(dual_obj, dual_jac!, zeros(m), fill(Inf, m), ones(m))
+    solve_subproblem!(workspace)
 
     # aplly external move limits to primal_x
     @. primal_x = clamp(primal_x, x .- move, x .+ move)
