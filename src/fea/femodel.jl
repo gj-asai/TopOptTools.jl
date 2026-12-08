@@ -17,7 +17,7 @@ struct FEModel{dim,T<:Real,G<:Grid{dim},CV<:CellValues,FV<:FacetValues,IP<:Inter
 end
 
 """
-     FEModel(; grid::Grid, ip::Interpolation, qr::QuadratureRule, mat_interp::MaterialInterpolation, constraints::Vector{Dirichlet}) 
+    FEModel(; grid::Grid, ip::Interpolation, qr::QuadratureRule, constraints::Vector{Dirichlet})
 
 Creates the finite element model and also computes the element volumes and
 a coloring of the grid for parallel assemble

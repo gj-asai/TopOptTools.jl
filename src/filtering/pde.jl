@@ -34,7 +34,7 @@ function PDEFilterScratch(cv::CellValues, dh::DofHandler, asm::Ferrite.AbstractA
 end
 
 struct PDEFilter{M<:SparseMatrixCSC}
-    Kf::M # stiffness matrix
+    Kf::SparseMatrixCSC{Float64,Int32} # lower triangle of the stiffness matrix, Int32 indices for MKL Pardiso
     T::M  # project elements to nodes
     TX::M # project nodes to elements
     ps::MKLPardisoSolver # linear solver
@@ -131,30 +131,27 @@ function PDEFilter(radius, model::FEModel{dim}) where {dim}
     set_iparm!(ps, 1, 1) # to be able to manually set iparm
     set_iparm!(ps, 12, 1) # tells Pardiso we are giving a CSC matrix instead of CSR
 
-    return PDEFilter(Kf, T, TX, ps, xnodal, rhs)
+    return PDEFilter(SparseMatrixCSC{Float64,Int32}(Kf), T, TX, ps, xnodal, rhs)
 end
 
 """
-    filter!(x::AbstractVector, f::PDEFilter)
+    (f::PDEFilter)(x::AbstractVector)
 
-In-place filtering of `x`
+Filters `x`, returns a new vector. Its transpose is applied with `f'(ȳ)`.
 """
-function filter!(x::AbstractVector, f::PDEFilter)
-    mul!(f.rhs, f.T, x) # f.rhs = f.T * x
+function (f::PDEFilter)(x::AbstractVector)
+    mul!(f.rhs, f.T, x) # project the element values to the nodes
     pardiso(f.ps, f.xnodal, f.Kf, f.rhs)
-    mul!(x, f.TX, f.xnodal) # x = f.TX * f.xnodal
-
-    set_phase!(f.ps, Pardiso.SOLVE_ITERATIVE_REFINE) # reuse factorization for next solves
+    set_phase!(f.ps, Pardiso.SOLVE_ITERATIVE_REFINE) # reuse the factorization in the next solves
+    return f.TX * f.xnodal # back to the elements
 end
 
-"""
-    filter!(x::AbstractVector, weight::AbstractVector, f::PDEFilter)
-
-In-place filtering of `x` using weights `weight`:
-weight * xfiltered = filter(weight * x)
-"""
-function filter!(x::AbstractVector, weight::AbstractVector, f::PDEFilter)
-    x .*= weight
-    filter!(x, f)
-    x ./= weight
+Base.adjoint(f::PDEFilter) = TransposedFilter(f)
+function (t::TransposedFilter{<:PDEFilter})(ȳ::AbstractVector)
+    f = t.parent
+    # y = TX Kf⁻¹ T x  ⇒  x̄ = Tᵀ Kf⁻¹ TXᵀ ȳ, Kf is symmetric
+    mul!(f.rhs, f.TX', ȳ)
+    pardiso(f.ps, f.xnodal, f.Kf, f.rhs)
+    set_phase!(f.ps, Pardiso.SOLVE_ITERATIVE_REFINE)
+    return f.T' * f.xnodal
 end

@@ -1,21 +1,41 @@
 """
-Basic implementation following the structure of
+Implementation of
 E. Andreassen, A. Clausen, M. Schevenels, B. S. Lazarov and O. Sigmund
 Efficient topology optimization in MATLAB using 88 lines of code
 Structural and Multidisciplinary Optimization (2011)
 """
 
+using TopOptTools
+
 using Ferrite, FerriteGmsh
 using TimerOutputs, Printf, GLMakie
-using TopOptTools
 import FerriteViz
 
-# defining a power law MaterialInterpolation with 1 design variable per element
-struct SIMP{dim,T<:Real,CT} <: MaterialInterpolation{1,T}
-    mat::Material{dim,T,CT}
-    penal::T
+# power law interpolation of the stiffness (SIMP)
+struct SIMP{CT<:SymmetricTensor{4}}
+    C_solid::CT # elasticity tensor of the solid material
+    C_void::CT # elasticity tensor of the void material
+    penal::Float64
 end
-TopOptTools.interpolate(xe::AbstractVector, simp::SIMP) = xe[1]^simp.penal * simp.mat.C
+# element stiffness matrix of linear elasticity, ∫ ∇ˢδu : C(xe) : ∇ˢu dΩ
+function (simp::SIMP)(Ke, xe, cellvalues)
+    ρ = xe[1]
+    C = simp.C_void + ρ^simp.penal * (simp.C_solid - simp.C_void)
+
+    fill!(Ke, 0.0)
+    for q in 1:getnquadpoints(cellvalues)
+        dΩ = getdetJdV(cellvalues, q)
+        for i in 1:getnbasefunctions(cellvalues)
+            ∇ˢδu = shape_symmetric_gradient(cellvalues, q, i)
+            for j in 1:i # lower triangle, Ke is symmetric
+                Ke[i, j] += ∇ˢδu ⊡ C ⊡ shape_symmetric_gradient(cellvalues, q, j) * dΩ
+            end
+        end
+    end
+    for j in axes(Ke, 2), i in 1:j-1
+        Ke[i, j] = Ke[j, i]
+    end
+end
 
 function simp(volfrac, rρ)
     reset_timer!()
@@ -24,6 +44,10 @@ function simp(volfrac, rρ)
     mesh_file = "examples/models/mbb.msh" # this example contains a rectangular mesh
     grid = redirect_stdout(() -> togrid(mesh_file), devnull) # suppress print from the Gmsh.jl call inside togrid
     @info "Done reading $(mesh_file): $(getnnodes(grid)) nodes, $(getncells(grid)) elements"
+
+    # element interpolation and quadrature
+    ip = Lagrange{RefQuadrilateral,1}() # linear elements
+    qr = QuadratureRule{RefQuadrilateral}(2) # 2 point quadrature
 
     # physical sets not defined in the mesh file
     xmax = maximum([n.x[1] for n in getnodes(grid)])
@@ -41,30 +65,31 @@ function simp(volfrac, rρ)
         NodalLoad("force", (0.0, -1.0)),
     ]
 
-    # material
-    mat = Isotropic2D(E=1.0, nu=0.3)
-    mat_interp = SIMP(mat, 3.0)
-
-    # element interpolation and quadrature
-    ip = Lagrange{RefQuadrilateral,1}() # linear elements
-    qr = QuadratureRule{RefQuadrilateral}(2) # 2 point quadrature
-
     # FE model
     model = FEModel(; grid, ip, qr, constraints)
     f = compute_rhs(loads, model)
 
     # initialize design variables
     x = fill(volfrac, getncells(grid))
-    xmin = fill(1e-3, getncells(grid))
-    xmax = fill(1, getncells(grid))
-    dcdx = similar(x)
-    dgdx = zeros(1, getncells(grid))
+    xmin = zeros(getncells(grid))
+    xmax = ones(getncells(grid))
+
+    # isotropic material
+    E_solid = 1.0
+    E_void = 1e-9
+    nu = 0.3
+    S(E) = [1/E -nu/E 0;
+        -nu/E 1/E 0;
+        0 0 2(1+nu)/E] # plane stress
+    C_solid = fromvoigt(SymmetricTensor{4,2,Float64}, inv(S(E_solid)))
+    C_void = fromvoigt(SymmetricTensor{4,2,Float64}, inv(S(E_void)))
 
     # initialize FE solver
-    fesolver = FEA(model, LinearElasticity(mat_interp))
+    mat_interp = SIMP(C_solid, C_void, 3.0)
+    fesolver = FEA(model, mat_interp, Val(1)) # 1 design variable per element
 
     @timeit "build filters" begin
-        @info "Building sensitivity filter with radius $rρ"
+        @info "Building density filter with radius $rρ"
         density_filter = ConvolutionFilter(rρ, model)
     end
 
@@ -83,36 +108,40 @@ function simp(volfrac, rρ)
         FerriteViz.cellplot!(ax, ds, x, colormap=:binary)
         display(fig)
 
+        # preallocate sensitivities
+        dcdx = similar(x)
+        dgdx = zeros(1, getncells(grid))
+        dcdxPhys = similar(x)
+        dvdxPhys = model.elemvol / sum(model.elemvol) / volfrac
+
         maxiter = 500
         for loop in 1:maxiter+1
-            @timeit "assemble stiffness" update_stiffness!(fesolver, x)
-            @timeit "linear solve" solve!(fesolver, f)
+            @timeit "filter" xPhys = density_filter(x)
+
+            @timeit "assemble stiffness" update_stiffness!(fesolver, xPhys)
+            @timeit "linear solve" u = solve!(fesolver, f)
 
             @timeit "evaluate functions" begin
                 # Objective: compliance
-                u = fesolver.solution
-                c = dot(u, fesolver.K, u)
+                c = f ⋅ u
 
                 # Constraint: max volume fraction
-                g = [x ⋅ model.elemvol / sum(model.elemvol) / volfrac - 1,]
+                g = [xPhys ⋅ dvdxPhys - 1]
             end
 
             @timeit "sensitivity analysis" begin
-                # Objective: compliance
-                adjoint_sensitivities!(dcdx, u, u, fesolver)
+                adjoint_sensitivities!(dcdxPhys, fesolver)
 
-                # Constraint: max volume fraction
-                dgdx .= model.elemvol' / sum(model.elemvol) / volfrac
-
-                # sensitivity filtering
-                @timeit "filter" TopOptTools.filter!(dcdx, x, density_filter)
+                # chain rule through the filter: dJ/dx = Hᵀ dJ/dxPhys
+                dcdx .= density_filter'(dcdxPhys)
+                dgdx[1, :] .= density_filter'(dvdxPhys)
             end
 
             # log and plot
             change = norm(x - mma.xold1, Inf)
             @info @sprintf "It = %4d | c = %10.4f | change = %8.2e" (loop - 1) c change
             empty!(ax)
-            FerriteViz.cellplot!(ax, ds, x, colormap=:binary)
+            FerriteViz.cellplot!(ax, ds, xPhys, colormap=:binary)
 
             # Stopping criterion: max change in the design variables
             change < 0.1 && break

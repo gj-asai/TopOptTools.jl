@@ -1,37 +1,50 @@
 """
-Multi-material topology optimization for ecoefficiency
+Implementation of
+M. Amani, G. Asai, C. Jansari, A. Luijten, T. Agrawal, J. Wu, F. Lachaud, J. Morlier and K. Masania
+Design and three-dimensional printing of eco-efficient multimaterial structures
+Materials & Design (2026)
 """
+
+using TopOptTools
 
 using Ferrite, FerriteGmsh
 using TimerOutputs, Printf, GLMakie
-using TopOptTools
 import FerriteViz
 
-mutable struct MMSOMP{dim,M,N,T<:Real,CT} <: MaterialInterpolation{N,T}
-    mat::Vector{Material{dim,T,CT}}
-    penal::T
+# multi-material interpolation with orientation: 2 densities and 1 angle per element
+mutable struct MMSOMP{CT<:SymmetricTensor{4}}
+    C1::CT # elasticity tensor of material 1, fibers along the x axis
+    C2::CT # elasticity tensor of material 2, fibers along the x axis
+    C_void::CT # elasticity tensor of the void
+    penal::Float64
 end
-MMSOMP(mat::Vector{Material{dim,T,CT}}, penal::T) where {dim,T,CT} = MMSOMP{dim,length(mat),length(mat) + 1,T,CT}(mat, penal)
 
-function TopOptTools.interpolate(xe::AbstractVector{T}, interp::MMSOMP{2}) where {T<:Real}
-    ρ, θ = xe[1:end-1], xe[end]
-    result = zero(SymmetricTensor{4,2,T})
-    for i in eachindex(interp.mat)
-        weight = one(T)
-        for j in eachindex(interp.mat)
-            if i == j
-                weight *= ρ[j]^interp.penal
-            else
-                weight *= one(T) - ρ[j]^interp.penal
+# element stiffness matrix of linear elasticity, ∫ ∇ˢδu ⊡ C(xe) ⊡ ∇ˢu dΩ
+function (mmsomp::MMSOMP)(Ke, xe, cellvalues)
+    ρ1, ρ2, θ = xe
+    C1, C2, penal = mmsomp.C1, mmsomp.C2, mmsomp.penal
+    C = mmsomp.C_void + rotate(
+        ρ1^penal * (1 - ρ2^penal) * C1 +
+        (1 - ρ1^penal) * ρ2^penal * C2,
+        θ)
+
+    fill!(Ke, 0.0)
+    for q in 1:getnquadpoints(cellvalues)
+        dΩ = getdetJdV(cellvalues, q)
+        for i in 1:getnbasefunctions(cellvalues)
+            ∇ˢδu = shape_symmetric_gradient(cellvalues, q, i)
+            for j in 1:i # lower triangle, Ke is symmetric
+                Ke[i, j] += ∇ˢδu ⊡ C ⊡ shape_symmetric_gradient(cellvalues, q, j) * dΩ
             end
         end
-        result += weight * interp.mat[i].C
     end
-    result = TopOptTools.void2D.C + rotate(result, θ)
-    return result
+    for j in axes(Ke, 2), i in 1:j-1
+        Ke[i, j] = Ke[j, i]
+    end
+    return nothing
 end
 
-function mm_ecotopopt(comp_max, volfrac, rρ, rθ, angle=0)
+function mm_ecotopopt(comp_max, volfrac, rρ, rθ, angle=0; maxiter=1200)
     reset_timer!()
 
     # read mesh
@@ -54,10 +67,26 @@ function mm_ecotopopt(comp_max, volfrac, rρ, rθ, angle=0)
         NodalLoad("force", (0.0, -100.0)),
     ]
 
-    # materials
-    carbon = Orthotropic2D(El=16.7e3, Et=3.7e3, nult=0.33, Glt=1.4e3, ρ=1.27e-3, CO2=10.1)
-    bamboo = Orthotropic2D(El=10.8e3, Et=4.6e3, nult=0.36, Glt=1.7e3, ρ=1.12e-3, CO2=2.9)
-    mat_interp = MMSOMP([carbon, bamboo], 1.0)
+    # orthotropic materials (carbon and bamboo), longitudinal (l) and transversal (t) properties in MPa
+    S(; El, Et, nult, Glt) = [1/El -nult/El 0;
+        -nult/El 1/Et 0;
+        0 0 1/Glt] # plane stress
+    Ccarbon = fromvoigt(SymmetricTensor{4,2,Float64}, inv(S(El=16.7e3, Et=3.7e3, nult=0.33, Glt=1.4e3)))
+    Cbamboo = fromvoigt(SymmetricTensor{4,2,Float64}, inv(S(El=10.8e3, Et=4.6e3, nult=0.36, Glt=1.7e3)))
+
+    # CO2 impact per volume of each material (gCO2-eq/mm^3): CO2 intensity × mass density
+    CO2_carbon = 10.1 * 1.27
+    CO2_bamboo = 2.9 * 1.12
+
+    # isotropic void
+    E = 1e-3
+    nu = 0.3
+    Svoid = [1/E -nu/E 0;
+        -nu/E 1/E 0;
+        0 0 2(1+nu)/E] # plane stress
+    C_void = fromvoigt(SymmetricTensor{4,2,Float64}, inv(Svoid))
+
+    mat_interp = MMSOMP(Ccarbon, Cbamboo, C_void, 1.0)
 
     # element interpolation and quadrature
     ip = Lagrange{RefQuadrilateral,1}() # linear elements
@@ -84,29 +113,43 @@ function mm_ecotopopt(comp_max, volfrac, rρ, rθ, angle=0)
         fill(π, getncells(grid))
     )))
 
-    xTilde = copy(x)
+    # auxiliary density fields
+    xFilt = copy(x)
     xPhys = copy(x)
-    dPhysdTilde = similar(x)
 
+    # sensitivities with respect to the physical design, CO2 and volume do not depend on the angle
+    dCO2dxPhys = zeros(length(x))
+    dCO2dxPhys[1:3:end] .= CO2_carbon * model.elemvol
+    dCO2dxPhys[2:3:end] .= CO2_bamboo * model.elemvol
+    dcdxPhys = zeros(length(x))
+    dvdxPhys = zeros(length(x))
+    dvdxPhys[1:3:end] .= model.elemvol
+    dvdxPhys[2:3:end] .= model.elemvol
+
+    # sensitivities with respect to the design variables
     dCO2dx = similar(x)
     dcdx = similar(x)
     dvdx = similar(x)
     dgdx = zeros(2, 3 * getncells(grid))
 
     # initialize linear solver
-    fesolver = FEA(model, LinearElasticity(mat_interp))
+    fesolver = FEA(model, mat_interp, Val(3)) # 3 design variables per element
 
     @timeit "build filters" begin
-        @info "Building sensitivity filter with radius $rρ"
+        @info "Building density filter with radius $rρ"
         density_filter = ConvolutionFilter(rρ, model)
         @info "Building orientation filter with radius $rθ"
         orientation_filter = ConvolutionFilter(rθ, model)
     end
 
+    # smoothed Heaviside projection and its derivative
+    heaviside(x, β, η) = (tanh(β * η) + tanh(β * (x - η))) / (tanh(β * η) + tanh(β * (1 - η)))
+    dheaviside(x, β, η) = β * (1 - tanh(β * (x - η))^2) / (tanh(β * η) + tanh(β * (1 - η)))
+
     # initial impact
     @views CO2_ini =
-        mat_interp.mat[1].CO2 * mat_interp.mat[1].ρ * xPhys[1:3:end] ⋅ model.elemvol +
-        mat_interp.mat[2].CO2 * mat_interp.mat[2].ρ * xPhys[2:3:end] ⋅ model.elemvol
+        CO2_carbon * xPhys[1:3:end] ⋅ model.elemvol +
+        CO2_bamboo * xPhys[2:3:end] ⋅ model.elemvol
 
     # history of the objective
     history = Float64[]
@@ -133,19 +176,16 @@ function mm_ecotopopt(comp_max, volfrac, rρ, rθ, angle=0)
         FerriteViz.cellplot!(ax, ds, xPhys[2:3:end], colormap=cmap2)
         display(fig)
 
-        maxiter = 1200
         for loop in 1:maxiter
-            @timeit "filter and project" begin
-                # filter
-                xTilde .= x
-                @views TopOptTools.filter!(xTilde[1:3:end], density_filter)
-                @views TopOptTools.filter!(xTilde[2:3:end], density_filter)
-                @views TopOptTools.filter!(xTilde[3:3:end], orientation_filter)
-
-                # heaviside projection
-                @. xPhys[1:3:end] = (tanh(beta * eta) + tanh(beta * (xTilde[1:3:end] - eta))) / (tanh(beta * eta) + tanh(beta * (1 - eta)))
-                @. xPhys[2:3:end] = (tanh(beta * eta) + tanh(beta * (xTilde[2:3:end] - eta))) / (tanh(beta * eta) + tanh(beta * (1 - eta)))
-                @. xPhys[3:3:end] = xTilde[3:3:end]
+            @timeit "filter" begin
+                @views xFilt[1:3:end] .= density_filter(x[1:3:end])
+                @views xFilt[2:3:end] .= density_filter(x[2:3:end])
+                @views xFilt[3:3:end] .= orientation_filter(x[3:3:end])
+            end
+            @timeit "project" begin
+                @views xPhys[1:3:end] .= heaviside.(xFilt[1:3:end], beta, eta)
+                @views xPhys[2:3:end] .= heaviside.(xFilt[2:3:end], beta, eta)
+                @views xPhys[3:3:end] .= xFilt[3:3:end]
             end
 
             @timeit "assemble stiffness" update_stiffness!(fesolver, xPhys)
@@ -153,57 +193,35 @@ function mm_ecotopopt(comp_max, volfrac, rρ, rθ, angle=0)
 
             @timeit "evaluate functions" begin
                 # Objective: CO2 impact
-                @views CO2 =
-                    mat_interp.mat[1].CO2 * mat_interp.mat[1].ρ * xPhys[1:3:end] ⋅ model.elemvol +
-                    mat_interp.mat[2].CO2 * mat_interp.mat[2].ρ * xPhys[2:3:end] ⋅ model.elemvol
+                CO2 = @views CO2_carbon * (xPhys[1:3:end] ⋅ model.elemvol) + CO2_bamboo * (xPhys[2:3:end] ⋅ model.elemvol)
 
-                # Constraint: max compliance
-                u = fesolver.solution
-                c = dot(u, fesolver.K, u)
+                # Constraint: compliance
+                c = f ⋅ fesolver.solution
 
-                # Constraint: max volume fraction
-                @views v = xPhys[1:3:end] ⋅ model.elemvol + xPhys[2:3:end] ⋅ model.elemvol
-
-                # all constraints
-                g = [c / comp_max - 1, v / volfrac / sum(model.elemvol) - 1]
+                # Constraint: volume
+                v = @views xPhys[1:3:end] ⋅ model.elemvol + xPhys[2:3:end] ⋅ model.elemvol
             end
 
             @timeit "sensitivity analysis" begin
-                # Objective: CO2 impact
-                dCO2dx[1:3:end] .= mat_interp.mat[1].CO2 * mat_interp.mat[1].ρ * model.elemvol
-                dCO2dx[2:3:end] .= mat_interp.mat[2].CO2 * mat_interp.mat[2].ρ * model.elemvol
-                dCO2dx[3:3:end] .= 0.0
+                # Compliance: dc/dxPhys = -uᵀ ∂K/∂xPhys u 
+                adjoint_sensitivities!(dcdxPhys, fesolver)
 
-                # Constraint: max compliance
-                adjoint_sensitivities!(dcdx, u, u, fesolver)
+                # chain rule through the projection and the filters
+                @views dCO2dx[1:3:end] .= density_filter'(dheaviside.(xFilt[1:3:end], beta, eta) .* dCO2dxPhys[1:3:end])
+                @views dCO2dx[2:3:end] .= density_filter'(dheaviside.(xFilt[2:3:end], beta, eta) .* dCO2dxPhys[2:3:end])
 
-                # Constraint: max volume fraction
-                dvdx[1:3:end] .= model.elemvol
-                dvdx[2:3:end] .= model.elemvol
-                dvdx[3:3:end] .= 0.0
+                @views dcdx[1:3:end] .= density_filter'(dheaviside.(xFilt[1:3:end], beta, eta) .* dcdxPhys[1:3:end])
+                @views dcdx[2:3:end] .= density_filter'(dheaviside.(xFilt[2:3:end], beta, eta) .* dcdxPhys[2:3:end])
+                @views dcdx[3:3:end] .= orientation_filter'(dcdxPhys[3:3:end])
 
-                # Chain rule - xPhys -> xTilde
-                @. dPhysdTilde[1:3:end] = beta * sech(beta * (xTilde[1:3:end] - eta))^2 / (tanh(beta * eta) + tanh(beta * (1 - eta)))
-                @. dPhysdTilde[2:3:end] = beta * sech(beta * (xTilde[2:3:end] - eta))^2 / (tanh(beta * eta) + tanh(beta * (1 - eta)))
-                @. dPhysdTilde[3:3:end] = 1.0
-                dCO2dx .*= dPhysdTilde
-                dcdx .*= dPhysdTilde
-                dvdx .*= dPhysdTilde
-
-                # Chain rule - xTilde -> x
-                # densities
-                for i in 1:2
-                    @views TopOptTools.filter!(dCO2dx[i:3:end], density_filter)
-                    @views TopOptTools.filter!(dcdx[i:3:end], density_filter)
-                    @views TopOptTools.filter!(dvdx[i:3:end], density_filter)
-                end
-                # angles, no need to filter dCO2dtheta and dvdtheta, they are all zero
-                @views TopOptTools.filter!(dcdx[3:3:end], orientation_filter)
-
-                # all constraints
-                dgdx[1, :] .= dcdx / comp_max
-                dgdx[2, :] .= dvdx / volfrac / sum(model.elemvol)
+                @views dvdx[1:3:end] .= density_filter'(dheaviside.(xFilt[1:3:end], beta, eta) .* dvdxPhys[1:3:end])
+                @views dvdx[2:3:end] .= density_filter'(dheaviside.(xFilt[2:3:end], beta, eta) .* dvdxPhys[2:3:end])
             end
+
+            # all constraints
+            g = [c / comp_max - 1, v / volfrac / sum(model.elemvol) - 1]
+            dgdx[1, :] .= dcdx / comp_max
+            dgdx[2, :] .= dvdx / volfrac / sum(model.elemvol)
 
             # Stopping criterion: relative change in the objective function
             change = if loop > 1

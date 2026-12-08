@@ -28,18 +28,9 @@ julia> simp(0.5, 0.5)
 
 Some reasonable parameters that can be tested in each example:
 1. `simp(0.5, 0.5)`
-2. `bracket(0.2, 5.0, 7.0, filename="path/to/results")`
+2. `bracket(0.2, 5.0, 7.0)`
 3. `thermal_actuator(0.3, 0.5)`
 4. `mm_ecotopopt(350, 0.5, 0.5, 0.5)`
-
-> [!TIP]
-> If `filename` is set to `"results/bracket"`, the script will create the files:
-> - `results/bracket.xxxx.vtu`: VTK Unstructured Grid File for each iteration
-> - `results/bracket.pvd`: Paraview Data File to visualize all iterations as a time series
-> - `results/bracket.h5`: HDF5 file containing the convergence history. Data is flattened to be compatible with other HDF5 readers
-> - `results/bracket.design.jld2`: JLD2 file containing the design variables at the final iteration. It is HDF5-compatible but best suited for post-processing by Julia code
->
-> The full path to the parent directory (`results/` in this case) must already exist, and existing files in it may be overwritten
 
 ## Structure
 In this repository you can find:

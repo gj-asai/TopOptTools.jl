@@ -42,22 +42,11 @@ function ConvolutionFilter(radius, model::FEModel)
 end
 
 """
-    filter!(x::AbstractVector, f::ConvolutionFilter)
+    (f::ConvolutionFilter)(x::AbstractVector)
 
-In-place filtering of `x`
+Filters `x`, returns a new vector. Its transpose is applied with `f'(ȳ)`.
 """
-function filter!(x::AbstractVector, f::ConvolutionFilter)
-    x .= f.H * x
-end
+(f::ConvolutionFilter)(x::AbstractVector) = f.H * x
 
-"""
-    filter!(x::AbstractVector, weight::AbstractVector, f::ConvolutionFilter)
-
-In-place filtering of `x` using weights `weight`:
-weight * xfiltered = H * (weight * x)
-"""
-function filter!(x::AbstractVector, weight::AbstractVector, f::ConvolutionFilter)
-    x .*= weight
-    filter!(x, f)
-    x ./= weight
-end
+Base.adjoint(f::ConvolutionFilter) = TransposedFilter(f)
+(t::TransposedFilter{<:ConvolutionFilter})(ȳ::AbstractVector) = t.parent.H' * ȳ
